@@ -1,0 +1,12 @@
+services:
+  drill:
+    build: .
+    image: alarm-clear-drill:latest
+    container_name: alarm-clear-drill
+    ports:
+      - "5000:5000"
+    environment:
+      # 抓取线程通过真实 HTTP 回环访问同一个 Flask 进程的 /metrics
+      SCRAPE_URL: http://127.0.0.1:5000/metrics
+      SCRAPE_TIMEOUT: "10"
+    restart: unless-stopped

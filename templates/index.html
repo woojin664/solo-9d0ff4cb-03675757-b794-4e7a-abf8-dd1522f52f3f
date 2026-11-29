@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>告警解除演练台 · 服务换实例</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>告警解除演练台 <span class="sub">服务换实例 · Prometheus 抓取模拟</span></h1>
+  <div class="addr">同一指标地址：<code>GET /metrics</code>（Prometheus 文本格式）→ 当前实例
+    <strong id="hdr-instance">A</strong></div>
+</header>
+
+<main class="grid">
+  <!-- 全局状态 -->
+  <section class="card span2" id="status-card">
+    <h2>当前判定</h2>
+    <div class="status-row">
+      <div class="badge" id="alarm-badge">—</div>
+      <div class="status-meta">
+        <div>第 <strong id="round-id">1</strong> 轮 · 实例 <strong id="round-instance">A</strong>
+          <span class="muted" id="round-reason"></span></div>
+        <div>本轮结论：<strong id="verdict">待判断</strong>
+          <span class="muted" id="rate-line"></span></div>
+        <div class="muted" id="inflight-line">无在途抓取</div>
+      </div>
+    </div>
+    <p class="rule">规则：同一轮内相邻成功样本的增量错误率 = Δ失败 / Δ请求；&gt; 5% 告警，≤ 5% 解除。
+      抓取失败、只有基线、无新增请求 → 待判断，原告警照旧。首份成功样本只做基线。</p>
+  </section>
+
+  <!-- 实例计数 -->
+  <section class="card">
+    <h2>① 增加计数</h2>
+    <div id="instance-panels"></div>
+  </section>
+
+  <!-- 抓取与切换 -->
+  <section class="card">
+    <h2>② 抓取 / 切换实例</h2>
+    <div class="btn-stack">
+      <button id="btn-scrape" class="primary">发起抓取</button>
+      <button id="btn-switch">切换实例（立即开新轮，可马上抓取）</button>
+      <button id="btn-reset" class="ghost">重置演练台</button>
+    </div>
+    <p class="muted small">每轮最多一笔抓取在途；切换后旧轮次的迟到回包会被整体丢弃，
+      不改基线、不改告警。</p>
+  </section>
+
+  <!-- 回包故障注入 -->
+  <section class="card">
+    <h2>③ 回包注入（一次性，作用于下一次 /metrics）</h2>
+    <div class="fault-row">
+      <label>延后秒数
+        <input type="number" id="delay-seconds" min="0.5" max="20" step="0.5" value="2">
+      </label>
+      <button id="btn-delay">让下一次回包延后</button>
+    </div>
+    <div class="fault-row">
+      <button id="btn-fail" class="danger">让下一次回包失败（HTTP 500）</button>
+      <button id="btn-clear-faults" class="ghost">清除未生效开关</button>
+    </div>
+    <div class="muted small" id="fault-state">无待生效开关</div>
+  </section>
+
+  <!-- 抓取记录 -->
+  <section class="card span2">
+    <h2>抓取记录 <span class="muted small">（迟到回包以“已丢弃”标记）</span></h2>
+    <table>
+      <thead>
+      <tr><th>#</th><th>轮次</th><th>实例</th><th>状态</th><th>HTTP</th><th>请求总数</th>
+        <th>失败总数</th><th>耗时</th><th>发起→完成</th></tr>
+      </thead>
+      <tbody id="scrape-tbody"></tbody>
+    </table>
+  </section>
+
+  <!-- 事件日志 -->
+  <section class="card span2">
+    <h2>事件日志</h2>
+    <ul class="logs" id="log-list"></ul>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
