@@ -46,6 +46,21 @@ _active_instance = "A"
 _round_id = 0
 _round = None  # 当前轮状态 dict
 
+# 内部代号：每次开新一轮（含重置）递增，且重置后也不回退。
+# 页面展示用的 round_id 会在重置时回到 1，若用它识别“是否仍属当前轮”，
+# 重置前旧抓取的回包会与重置后第 1 轮撞号；generation 专门用来避免这种歧义。
+_generation = 0
+
+# ---- 诊断累计：进程启动以来，重置与抓取记录滚动淘汰都不清零 --------------
+# 只保留累计数，以及尚未结束的抓取（scrape_id -> 发起时的 generation）。
+_diag = {
+    "accepted": 0,
+    "success": 0,
+    "failure": 0,
+    "expired": 0,
+    "in_flight": {},
+}
+
 # 一次性回包控制：下一次 /metrics 生效后自动复位
 _pending_delay = 0.0
 _pending_fail = False
@@ -70,10 +85,12 @@ def _log(level: str, message: str) -> None:
 
 def _new_round(reason: str) -> None:
     """开启新一轮。调用方需持锁。旧轮次对象保持冻结，迟到回包只会落到旧对象上。"""
-    global _round_id, _round
+    global _round_id, _round, _generation
     _round_id += 1
+    _generation += 1
     _round = {
         "round_id": _round_id,
+        "generation": _generation,
         "instance": _active_instance,
         "baseline": None,       # 首份成功样本：{"requests_total", "failures_total", "scrape_id"}
         "last_sample": None,    # 最近一份成功样本
@@ -147,13 +164,28 @@ def _parse_metrics(text: str) -> dict:
     return out
 
 
-def _finish_scrape(scrape_id: int, round_id: int, ok: bool,
+def _finish_scrape(scrape_id: int, round_id: int, generation: int, ok: bool,
                    parsed: dict | None, error: str | None,
                    status_code: int | None, elapsed_ms: int) -> None:
-    """抓取回包统一入口。旧轮次回包在此被整体丢弃。"""
+    """抓取回包统一入口。旧轮次回包在此被整体丢弃。
+
+    诊断累计先于历史记录处理：即使该笔抓取已因抓取记录滚动淘汰而不在
+    _scrapes 里，也要把结束状态累计进去。
+    """
     global _alarm_active
 
     with _lock:
+        # ---- 诊断累计：结束即从在途集合移除，再按“结束时是否仍属当前轮”分类 ----
+        started_generation = _diag["in_flight"].pop(scrape_id, None)
+        if started_generation is not None:
+            if started_generation == _generation:
+                # 结束时仍属当前轮：按成功 / 失败分别累计
+                _diag["success" if ok else "failure"] += 1
+            else:
+                # 其余（含旧轮迟到回包、切换或重置前发出的抓取）计入过期；
+                # 收到 500 也一样，仍是过期而不是失败
+                _diag["expired"] += 1
+
         sc = _scrapes.get(scrape_id)
         if sc is None:
             return
@@ -172,12 +204,13 @@ def _finish_scrape(scrape_id: int, round_id: int, ok: bool,
                 "instance_label": parsed.get("instance_label"),
             }
 
-        # 核心保护：轮次号不匹配 => 迟到回包，冻结为 stale，不触碰任何判断状态
-        if round_id != _round_id:
+        # 核心保护：内部代号不匹配 => 迟到回包，冻结为 stale，不触碰任何判断状态。
+        # 用 generation 而非页面 round_id，避免重置后 round_id 回到 1 时误判。
+        if generation != _generation:
             sc["stale"] = True
             _log(
                 "warn",
-                f"第 {round_id} 轮的抓取 #{scrape_id} 迟到（当前已到第 {_round_id} 轮），"
+                f"第 {round_id} 轮发起的抓取 #{scrape_id} 迟到（当前为第 {_round_id} 轮），"
                 f"回包整体丢弃：基线与告警均不改动",
             )
             return
@@ -245,7 +278,7 @@ def _finish_scrape(scrape_id: int, round_id: int, ok: bool,
             )
 
 
-def _scrape_worker(scrape_id: int, round_id: int):
+def _scrape_worker(scrape_id: int, round_id: int, generation: int):
     start = time.monotonic()
     try:
         with urllib.request.urlopen(SCRAPE_URL, timeout=SCRAPE_TIMEOUT) as resp:
@@ -255,15 +288,15 @@ def _scrape_worker(scrape_id: int, round_id: int):
         if "http_requests_total" not in parsed or "http_failures_total" not in parsed:
             raise ValueError("回包缺少 http_requests_total / http_failures_total 指标")
         elapsed = int((time.monotonic() - start) * 1000)
-        _finish_scrape(scrape_id, round_id, True, parsed, None, status, elapsed)
+        _finish_scrape(scrape_id, round_id, generation, True, parsed, None, status, elapsed)
     except urllib.error.HTTPError as exc:
         elapsed = int((time.monotonic() - start) * 1000)
-        _finish_scrape(scrape_id, round_id, False, None,
+        _finish_scrape(scrape_id, round_id, generation, False, None,
                        f"HTTP {exc.code}", exc.code, elapsed)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         elapsed = int((time.monotonic() - start) * 1000)
         reason = f"超时（>{SCRAPE_TIMEOUT:g}s）" if isinstance(exc, TimeoutError) else str(exc)
-        _finish_scrape(scrape_id, round_id, False, None, reason, None, elapsed)
+        _finish_scrape(scrape_id, round_id, generation, False, None, reason, None, elapsed)
 
 
 @app.post("/api/scrape")
@@ -275,6 +308,7 @@ def api_scrape():
         _scrape_seq += 1
         scrape_id = _scrape_seq
         round_id = _round_id
+        generation = _round["generation"]
         record = {
             "scrape_id": scrape_id,
             "round_id": round_id,
@@ -291,6 +325,9 @@ def api_scrape():
         }
         _scrapes[scrape_id] = record
         _round["in_flight_id"] = scrape_id
+        # 诊断累计：受理计数永远增加；未结束的抓取单独登记，不受记录淘汰影响
+        _diag["accepted"] += 1
+        _diag["in_flight"][scrape_id] = generation
         # 只保留最近 HISTORY_LIMIT 条
         if len(_scrapes) > HISTORY_LIMIT:
             for old_id in sorted(_scrapes)[: len(_scrapes) - HISTORY_LIMIT]:
@@ -298,7 +335,7 @@ def api_scrape():
         _log("info", f"第 {round_id} 轮发起抓取 #{scrape_id}（目标实例 {_round['instance']}）")
 
     threading.Thread(
-        target=_scrape_worker, args=(scrape_id, round_id), daemon=True
+        target=_scrape_worker, args=(scrape_id, round_id, generation), daemon=True
     ).start()
     return jsonify({"ok": True, "scrape_id": scrape_id, "round_id": round_id})
 
@@ -379,9 +416,9 @@ def api_clear_faults():
 
 @app.post("/api/reset")
 def api_reset():
-    global _alarm_active, _active_instance, _pending_delay, _pending_fail, _scrapes, _scrape_seq, _round_id
+    global _alarm_active, _active_instance, _pending_delay, _pending_fail, _scrapes, _round_id
     with _lock:
-        # 抬高轮次号，使任何在途回包全部作废
+        # 抬高轮次号/内部代号，使任何在途回包全部作废
         for inst in _instances.values():
             inst["requests_total"] = 0
             inst["failures_total"] = 0
@@ -389,10 +426,13 @@ def api_reset():
         _alarm_active = False
         _pending_delay, _pending_fail = 0.0, False
         _scrapes = {}
-        _scrape_seq = 0
         _round_id = 0
+        # 注意：诊断累计（_diag）与抓取序号 _scrape_seq 不重置。
+        # 累计数要跨重置接着统计；在途旧抓取仍以唯一 scrape_id 登记在 _diag 里，
+        # 序号若回到 0 会与旧抓取撞号，导致结束归类错乱。
         _new_round("手动重置")
-        _log("info", "演练台已重置：计数清零、告警清除、回到实例 A 第 1 轮")
+        _log("info", "演练台已重置：计数清零、告警清除、回到实例 A 第 1 轮"
+                     "（诊断累计与未结束抓取继续统计）")
         return jsonify({"ok": True})
 
 
@@ -401,6 +441,66 @@ def api_reset():
 # --------------------------------------------------------------------------
 def _snapshot_instances():
     return {k: dict(v) for k, v in _instances.items()}
+
+
+def _diagnostics() -> dict:
+    """诊断快照。只读，且只在锁内读内存状态：不发起抓取、不触碰故障开关。
+
+    在途按“发起时的内部代号是否等于当前代号”分成两项：
+      - in_flight_current：当前轮在途（每轮最多一笔）
+      - in_flight_stale：所有旧轮（含重置前）尚未结束的抓取
+    结束归类的规则：结束时仍属当前轮才记成功/失败；其余一律记过期（收到 500 也算过期）。
+    因此同一次读取内恒有：
+      accepted = success + failure + expired + in_flight_current + in_flight_stale
+    """
+    in_flight_current = sum(1 for g in _diag["in_flight"].values() if g == _generation)
+    in_flight_stale = len(_diag["in_flight"]) - in_flight_current
+    return {
+        "accepted": _diag["accepted"],
+        "success": _diag["success"],
+        "failure": _diag["failure"],
+        "expired": _diag["expired"],
+        "in_flight_current": in_flight_current,
+        "in_flight_stale": in_flight_stale,
+        "identity_ok": _diag["accepted"] == (
+            _diag["success"] + _diag["failure"] + _diag["expired"]
+            + in_flight_current + in_flight_stale
+        ),
+    }
+
+
+@app.get("/diagnostics")
+def diagnostics():
+    """独立诊断端点：Prometheus 文本格式，便于直接从浏览器或 Prometheus 抓取。
+
+    与 /metrics（模拟被监控服务、会消耗一次性故障开关）完全不同：
+    这里只读演练台的诊断累计，绝不发起抓取或消耗故障开关。
+    """
+    with _lock:
+        d = _diagnostics()
+    lines = [
+        "# HELP drill_scrapes_accepted_total 进程启动以来受理的抓取总数（重置不清零）",
+        "# TYPE drill_scrapes_accepted_total counter",
+        f"drill_scrapes_accepted_total {d['accepted']}",
+        "# HELP drill_scrapes_success_total 结束时仍属当前轮且成功的抓取数",
+        "# TYPE drill_scrapes_success_total counter",
+        f"drill_scrapes_success_total {d['success']}",
+        "# HELP drill_scrapes_failure_total 结束时仍属当前轮但失败的抓取数",
+        "# TYPE drill_scrapes_failure_total counter",
+        f"drill_scrapes_failure_total {d['failure']}",
+        "# HELP drill_scrapes_expired_total 结束时已不属当前轮的抓取数（含收到 500 的迟到回包）",
+        "# TYPE drill_scrapes_expired_total counter",
+        f"drill_scrapes_expired_total {d['expired']}",
+        "# HELP drill_scrapes_in_flight_current 当前轮尚未结束的抓取数",
+        "# TYPE drill_scrapes_in_flight_current gauge",
+        f"drill_scrapes_in_flight_current {d['in_flight_current']}",
+        "# HELP drill_scrapes_in_flight_stale 所有旧轮尚未结束的抓取数",
+        "# TYPE drill_scrapes_in_flight_stale gauge",
+        f"drill_scrapes_in_flight_stale {d['in_flight_stale']}",
+    ]
+    return "\n".join(lines) + "\n", 200, {
+        "Content-Type": "text/plain; version=0.0.4; charset=utf-8"
+    }
 
 
 @app.get("/api/state")
@@ -419,6 +519,7 @@ def api_state():
             "pending_fail": _pending_fail,
             "scrapes": scrape_list,
             "logs": list(_logs),
+            "diagnostics": _diagnostics(),
         })
 
 

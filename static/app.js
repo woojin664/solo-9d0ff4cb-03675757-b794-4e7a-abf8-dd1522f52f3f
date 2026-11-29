@@ -41,6 +41,16 @@ function render(state) {
     : "无在途抓取，可发起抓取";
   $("btn-scrape").disabled = state.in_flight;
 
+  // 诊断摘要（只读 /diagnostics，不触发抓取）
+  const diag = state.diagnostics;
+  if (diag) {
+    let txt = `已受理 ${diag.accepted} · 成功 ${diag.success} · 失败 ${diag.failure}`
+      + ` · 过期 ${diag.expired} · 在途（当前轮 ${diag.in_flight_current}`
+      + ` / 旧轮 ${diag.in_flight_stale}）`;
+    if (!diag.identity_ok) txt += " ⚠ 计数不闭合";
+    $("diag-summary").textContent = txt;
+  }
+
   // 实例计数面板
   const panels = $("instance-panels");
   panels.innerHTML = "";
